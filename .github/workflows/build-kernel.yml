@@ -75,6 +75,8 @@ jobs:
       - name: Configure kernel
         working-directory: kernel
         run: |
+          # 3.10 kernels do not create the O= directory themselves
+          mkdir -p out
           make O=out ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- HOSTCC=gcc HOSTCFLAGS=-fcommon \
             "${{ inputs.defconfig }}"
 
