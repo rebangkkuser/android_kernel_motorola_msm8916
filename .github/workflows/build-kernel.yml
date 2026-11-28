@@ -1,0 +1,182 @@
+name: build kernel (clang)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Kernel branch (empty = default branch)"
+        required: false
+        default: ""
+      defconfig:
+        description: "Defconfig"
+        required: true
+        default: "harpia_defconfig"
+      localversion:
+        description: "CONFIG_LOCALVERSION, e.g. -MyKernel (empty = keep the defconfig value)"
+        required: false
+        default: ""
+      localversion_auto:
+        description: "Enable CONFIG_LOCALVERSION_AUTO (appends git info to the version)"
+        type: choice
+        options:
+          - "y"
+          - "n"
+        default: "n"
+      ramdisk_path:
+        description: "Ramdisk (cpio.gz) path inside this repo"
+        required: true
+        default: "ramdisk.cpio.gz"
+      pad_to_16mb:
+        description: "Zero-pad boot.img to exactly 16 MiB (like the stock partition dump)"
+        type: choice
+        options:
+          - "y"
+          - "n"
+        default: "y"
+
+env:
+  KERNEL_REPO: rebangkkuser/android_kernel_motorola_msm8916
+  ARCH: arm
+  CROSS_COMPILE: arm-linux-gnueabi-
+  # boot.img parameters, taken from the stock harpia boot.img
+  BOOT_BASE: "0x80000000"
+  BOOT_PAGESIZE: "2048"
+  BOOT_RAMDISK_OFFSET: "0x01000000"
+  BOOT_SECOND_OFFSET: "0x00f00000"
+  BOOT_TAGS_OFFSET: "0x00000100"
+  BOOT_OS_VERSION: "7.1.1"
+  BOOT_OS_PATCH_LEVEL: "2018-06"
+  BOOT_CMDLINE: "console=ttyHSL0,115200,n8 androidboot.console=ttyHSL0 androidboot.hardware=qcom msm_rtb.filter=0x3F ehci-hcd.park=3 vmalloc=400M androidboot.bootdevice=7824900.sdhci movablecore=160M buildvariant=user"
+  BOOT_SIZE_BYTES: "16777216"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ci
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm gcc-arm-linux-gnueabi \
+            bc bison flex libssl-dev libelf-dev ccache device-tree-compiler \
+            build-essential zlib1g-dev
+
+      - name: Clone kernel
+        run: |
+          if [ -n "${{ inputs.branch }}" ]; then
+            git clone --depth=1 -b "${{ inputs.branch }}" https://github.com/${KERNEL_REPO} kernel
+          else
+            git clone --depth=1 https://github.com/${KERNEL_REPO} kernel
+          fi
+
+      - name: Configure kernel
+        working-directory: kernel
+        run: |
+          make O=out ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- HOSTCC=gcc HOSTCFLAGS=-fcommon \
+            "${{ inputs.defconfig }}"
+
+          # LOCALVERSION_AUTO: y / n
+          if [ "${{ inputs.localversion_auto }}" = "y" ]; then
+            scripts/config --file out/.config --enable LOCALVERSION_AUTO
+          else
+            scripts/config --file out/.config --disable LOCALVERSION_AUTO
+          fi
+
+          # LOCALVERSION override (only if provided)
+          if [ -n "${{ inputs.localversion }}" ]; then
+            scripts/config --file out/.config --set-str LOCALVERSION "${{ inputs.localversion }}"
+          fi
+
+          make O=out ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- HOSTCC=gcc HOSTCFLAGS=-fcommon olddefconfig
+          grep -E '^(# )?CONFIG_LOCALVERSION' out/.config
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          # 3.10 kernel: clang's integrated assembler breaks, so use the gcc binutils `as`
+          export KCFLAGS="-Wno-error -Wno-unused-variable -Wno-format -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -fno-integrated-as"
+          make O=out ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- \
+            CC=clang HOSTCC=gcc HOSTCFLAGS=-fcommon \
+            CLANG_TRIPLE=arm-linux-gnueabi- KCFLAGS="$KCFLAGS" \
+            -j"$(nproc)" zImage dtbs modules 2>&1 | tee build.log
+          make O=out ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- kernelrelease | tail -n1 | tee ../kernelrelease.txt
+
+      - name: Build boot image tools
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/mkbootimg tools-mkbootimg
+          make -C tools-mkbootimg
+          # dtbTool: use the one from the kernel tree if present, else the LineageOS qcom one
+          if [ -f kernel/scripts/dtbTool ] || [ -f kernel/scripts/dtbTool/dtbTool.c ]; then
+            echo "using dtbTool from the kernel tree"
+          else
+            git clone --depth=1 https://github.com/LineageOS/android_device_qcom_common tools-qcom
+            make -C tools-qcom/dtbtool
+            cp tools-qcom/dtbtool/dtbtool tools-dtbtool
+          fi
+
+      - name: Pack boot.img
+        run: |
+          set -e
+          mkdir -p artifacts
+
+          # dt.img (stock harpia uses QCDT v3)
+          DTBTOOL=tools-dtbtool
+          [ -x "$DTBTOOL" ] || DTBTOOL=kernel/scripts/dtbTool
+          DTB_ARGS=(-o artifacts/dt.img -s "$BOOT_PAGESIZE" -p kernel/out/scripts/dtc/ kernel/out/arch/arm/boot/dts/)
+          "$DTBTOOL" --force-v3 --motorola 1 "${DTB_ARGS[@]}" \
+            || "$DTBTOOL" --force-v3 "${DTB_ARGS[@]}" \
+            || "$DTBTOOL" "${DTB_ARGS[@]}"
+          python3 - <<'EOF'
+          import struct
+          d = open("artifacts/dt.img", "rb").read(12)
+          print("dt.img magic:", d[:4], "version:", struct.unpack("<I", d[4:8])[0], "entries:", struct.unpack("<I", d[8:12])[0])
+          EOF
+
+          tools-mkbootimg/mkbootimg \
+            --kernel kernel/out/arch/arm/boot/zImage \
+            --ramdisk "ci/${{ inputs.ramdisk_path }}" \
+            --dt artifacts/dt.img \
+            --cmdline "$BOOT_CMDLINE" \
+            --base "$BOOT_BASE" \
+            --pagesize "$BOOT_PAGESIZE" \
+            --ramdisk_offset "$BOOT_RAMDISK_OFFSET" \
+            --second_offset "$BOOT_SECOND_OFFSET" \
+            --tags_offset "$BOOT_TAGS_OFFSET" \
+            --os_version "$BOOT_OS_VERSION" \
+            --os_patch_level "$BOOT_OS_PATCH_LEVEL" \
+            -o artifacts/boot.img
+          echo "boot.img before padding: $(stat -c%s artifacts/boot.img) bytes"
+
+      - name: Pad and verify boot.img size (16 MiB)
+        run: |
+          set -e
+          SIZE=$(stat -c%s artifacts/boot.img)
+          if [ "$SIZE" -gt "$BOOT_SIZE_BYTES" ]; then
+            echo "::error::boot.img is $SIZE bytes, bigger than 16 MiB ($BOOT_SIZE_BYTES)"
+            exit 1
+          fi
+          if [ "${{ inputs.pad_to_16mb }}" = "y" ]; then
+            truncate -s "$BOOT_SIZE_BYTES" artifacts/boot.img
+          fi
+          FINAL=$(stat -c%s artifacts/boot.img)
+          echo "boot.img final size: $FINAL bytes"
+          if [ "${{ inputs.pad_to_16mb }}" = "y" ] && [ "$FINAL" -ne "$BOOT_SIZE_BYTES" ]; then
+            echo "::error::boot.img is not exactly 16 MiB"
+            exit 1
+          fi
+          echo "OK: boot.img size check passed"
+
+      - name: Collect artifacts
+        run: |
+          cp kernel/out/arch/arm/boot/zImage* artifacts/ || true
+          cp kernel/out/.config artifacts/config
+          cp kernel/build.log kernelrelease.txt artifacts/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-msm8916-clang
+          path: artifacts/
+          
